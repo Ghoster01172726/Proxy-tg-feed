@@ -3,7 +3,7 @@ name: Refresh proxy feed
 on:
   workflow_dispatch: {}
   schedule:
-    # Every 2 days at 00:00 UTC.
+    # Odd calendar dates at 00:00 UTC.
     - cron: "0 0 */2 * *"
 
 permissions:
@@ -13,16 +13,18 @@ jobs:
   refresh:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Scrape the channels and write proxies.json
         run: |
           python3 - <<'PY'
           import json, re, socket, urllib.parse, urllib.request
 
+          from pathlib import Path
+          from feedcheck import select_records, write_feed
+
           CHANNELS = ["ProxyMTProto", "mtpro_xyz"]
           entries = []
-          seen = set()
           pattern = re.compile(r'(?:tg://proxy|https://t\.me/proxy)\?[^"\'\s<)]+')
 
           for channel in CHANNELS:
@@ -60,15 +62,13 @@ jobs:
                   if "iran" in host_lower or re.search(r"(^|\.)ir(\.|$)", host_lower):
                       continue
                   secret = params.get("secret", "")
-                  key = (server, port_int, secret)
-                  if key in seen:
-                      continue
-                  seen.add(key)
                   entries.append({"host": server, "port": port_int, "secret": secret, "label": server})
 
-          if not entries:
-              print("no entries scraped from any channel, keeping the previous proxies.json untouched")
-              raise SystemExit(0)
+          # Validate before enrichment. No usable records means the job fails
+          # visibly and leaves the previous snapshot in place.
+          collected = len(entries)
+          entries = select_records(entries)
+          print(f"discarded {collected - len(entries)} invalid or duplicate records")
 
           # Resolve each unique host to an IP and batch-geolocate it (ip-api.com,
           # free, no key, up to 100 per request), so the app can show/prioritize
@@ -96,8 +96,10 @@ jobs:
                   )
                   with urllib.request.urlopen(req, timeout=15) as resp:
                       for r in json.loads(resp.read()):
-                          if r.get("status") == "success":
-                              ip_country[r["query"]] = r.get("countryCode")
+                          code = r.get("countryCode")
+                          if (r.get("status") == "success" and isinstance(code, str)
+                                  and re.fullmatch(r"[A-Z]{2}", code)):
+                              ip_country[r["query"]] = code
               except Exception as e:
                   print(f"geo-lookup batch failed, leaving those entries untagged: {e}")
 
@@ -110,8 +112,7 @@ jobs:
           # RU-tagged entries first, so the app's default (unsorted) fallback still favors them.
           entries.sort(key=lambda e: e.get("country") != "RU")
 
-          with open("proxies.json", "w") as f:
-              json.dump(entries, f)
+          write_feed(Path("proxies.json"), entries)
           ru_count = sum(1 for e in entries if e.get("country") == "RU")
           print(f"wrote {len(entries)} proxies ({ru_count} tagged RU)")
           PY
